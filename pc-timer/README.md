@@ -79,6 +79,7 @@
 |---|---|---|
 | `ServerUrl` | | 관리 컴퓨터 주소 |
 | `CenterName` | | 로그인 화면의 센터 이름 |
+| `PcName` | (비움) | 관리 화면에 보일 이 PC의 이름. 예: `"1번 컴퓨터"`. 비우면 Windows 컴퓨터 이름 |
 | `LogoFile` | `"logo.png"` | 로그인 화면 로고. 다른 로고로 바꾸려면 `client` 폴더의 `logo.png`를 같은 이름으로 덮어쓰기 |
 | `ShowShutdownButton` | `true` | 로그인 화면에 [컴퓨터 끄기] 버튼 표시 |
 | `EndAction` | `"Lock"` | 시간이 끝나거나 그만하면: `Lock` 로그인 화면으로 / `Logoff` Windows 로그아웃 / `Shutdown` 컴퓨터 끄기 |

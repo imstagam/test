@@ -16,6 +16,7 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $defaults = @{
     ServerUrl          = 'http://관리컴퓨터이름:8787'
     CenterName         = '우리 센터'
+    PcName             = ''
     LogoFile           = 'logo.png'
     ShowShutdownButton = $true
     WarnMinutes        = @(5, 1)
@@ -41,6 +42,29 @@ $Mutex = New-Object System.Threading.Mutex($true, $mutexName, [ref]$created)
 if (-not $created) { exit }
 
 $ServerUrl = ([string]$cfg.ServerUrl).TrimEnd('/')
+$PcName    = if ([string]$cfg.PcName) { ([string]$cfg.PcName).Trim() } else { $env:COMPUTERNAME }
+
+# 이 PC만의 고유 번호: Windows 설치 번호 + 네트워크 카드 주소 (컴퓨터 이름이 같거나 복제된 PC도 구분됨)
+function Get-PcId {
+    $parts = @()
+    try { $parts += [string](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid -ErrorAction Stop).MachineGuid } catch { }
+    try {
+        $macs = @([System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
+            Where-Object {
+                ([string]$_.NetworkInterfaceType -in @('Ethernet', 'Wireless80211', 'GigabitEthernet')) -and
+                ($_.Description -notmatch 'Virtual|Hyper-V|VMware|VirtualBox|TAP|Bluetooth|Loopback|VPN|WAN Miniport')
+            } |
+            ForEach-Object { $_.GetPhysicalAddress().ToString() } |
+            Where-Object { $_ -and $_ -ne '000000000000' } |
+            Sort-Object)
+        if ($macs.Count -gt 0) { $parts += $macs[0] }
+    } catch { }
+    $parts += $env:COMPUTERNAME
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $hash = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($parts -join '|')))
+    return (($hash[0..7] | ForEach-Object { $_.ToString('x2') }) -join '')
+}
+$PcId = Get-PcId
 $GraceSec  = [int]$cfg.GraceSeconds
 $HbSec     = [Math]::Max(10, [int]$cfg.HeartbeatSeconds)
 $Action    = [string]$cfg.EndAction
@@ -294,7 +318,7 @@ function Set-Msg([string]$text, [switch]$Info) {
     $MsgLabel.Text = $text
 }
 function Set-Status {
-    $StatusLabel.Text = if ($S.Online) { "관리 컴퓨터 연결됨 · $env:COMPUTERNAME" } else { "⚠ 관리 컴퓨터에 연결 안 됨 · $env:COMPUTERNAME" }
+    $StatusLabel.Text = if ($S.Online) { "관리 컴퓨터 연결됨 · $PcName" } else { "⚠ 관리 컴퓨터에 연결 안 됨 · $PcName" }
 }
 
 # ---- 남은 시간 표시 (오른쪽 아래) + 그만하기 버튼
@@ -458,7 +482,7 @@ function Invoke-Login {
     $LoginBtn.Enabled = $false
     Set-Msg '확인하는 중...' -Info
     [System.Windows.Forms.Application]::DoEvents()
-    $r = Invoke-Api '/api/login' @{ name = $name; password = $pw; pc = $env:COMPUTERNAME }
+    $r = Invoke-Api '/api/login' @{ name = $name; password = $pw; pc = $PcName; pcId = $PcId }
     $LoginBtn.Enabled = $true
     $PwBox.Text = ''
     if ($null -eq $r) {

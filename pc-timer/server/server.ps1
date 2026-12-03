@@ -200,6 +200,12 @@ function Invoke-Sweep {
     return $changed
 }
 
+function Get-SessionPcId($s) {
+    $id = [string]$s.pcId
+    if (-not $id) { $id = [string]$s.pc }
+    return $id
+}
+
 function Find-ChildByName([string]$name) {
     $n = $name.Trim()
     foreach ($c in $Data.children.Values) { if (([string]$c.name).Trim() -ieq $n) { return $c } }
@@ -244,6 +250,8 @@ function Invoke-ClientApi([string]$path, $body) {
             $name = ([string]$body.name).Trim()
             $pw = [string]$body.password
             $pc = ([string]$body.pc).Trim()
+            $pcId = ([string]$body.pcId).Trim()       # PC마다 다른 고유 번호 (컴퓨터 이름이 같아도 구분)
+            if (-not $pcId) { $pcId = $pc }
             $c = Find-ChildByName $name
             $now = Get-NowTicks
             if (-not $c) { return (Fail '이름 또는 비밀번호가 맞지 않아요.') }
@@ -259,11 +267,21 @@ function Invoke-ClientApi([string]$path, $body) {
 
             foreach ($tok in @($Data.sessions.Keys)) {
                 $s = $Data.sessions[$tok]
+                $samePc = (Get-SessionPcId $s) -eq $pcId
                 if ([string]$s.childId -eq [string]$c.id) {
-                    if ([string]$s.pc -ieq $pc) { Close-Session $tok '다시 로그인' -Charge }
+                    if ($samePc) { Close-Session $tok '다시 로그인' -Charge }
                     else { Save-Data; return (Fail ("다른 컴퓨터({0})에서 사용 중이에요." -f $s.pc)) }
-                } elseif ([string]$s.pc -ieq $pc) {
-                    Close-Session $tok '다른 아이가 로그인' -Charge
+                } elseif ($samePc) {
+                    $Kicked[$tok] = '이 컴퓨터에서 다른 친구가 로그인해서 끝났어요.'
+                    Close-Session $tok '같은 PC에서 다른 아이가 로그인' -Charge
+                }
+            }
+            # 컴퓨터 이름이 겹치면 관리 화면에서 구분되도록 뒤에 번호를 붙임
+            foreach ($s in $Data.sessions.Values) {
+                if ([string]$s.pc -ieq $pc -and (Get-SessionPcId $s) -ne $pcId) {
+                    Write-Log ("주의: 컴퓨터 이름이 같은 PC가 여러 대예요 ({0}). 아이 PC config.json 의 PcName 으로 이름을 정해 주세요." -f $pc)
+                    $pc = '{0}-{1}' -f $pc, $pcId.Substring(0, [Math]::Min(4, $pcId.Length))
+                    break
                 }
             }
 
@@ -272,7 +290,7 @@ function Invoke-ClientApi([string]$path, $body) {
 
             $token = New-RandomHex 24
             $Data.sessions[$token] = @{
-                token = $token; childId = [string]$c.id; pc = $pc
+                token = $token; childId = [string]$c.id; pc = $pc; pcId = $pcId
                 startTicks = $now; lastTicks = $now; chargedSec = [long]0
                 startStr = (Get-Date).ToString('yyyy-MM-dd HH:mm')
             }
