@@ -73,6 +73,8 @@ $WarnList  = @($cfg.WarnMinutes | ForEach-Object { [double]$_ })
 
 $DataDir     = Join-Path $env:ProgramData 'PCTimer'
 $SessionFile = Join-Path $DataDir 'session.json'
+$RosterFile  = Join-Path $DataDir 'roster.json'    # 관리 컴퓨터가 꺼졌을 때 쓸 명단
+$PendingFile = Join-Path $DataDir 'pending.json'   # 관리 컴퓨터에 아직 못 보낸 사용 기록
 $LogFile     = Join-Path $DataDir 'log.txt'
 try { if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null } } catch { }
 try { if ((Test-Path $LogFile) -and (Get-Item $LogFile).Length -gt 1MB) { Move-Item $LogFile "$LogFile.old" -Force } } catch { }
@@ -98,7 +100,7 @@ if (-not $Test) {
 # ---------------------------------------------------------------- 서버 통신
 function Invoke-Api([string]$path, [hashtable]$body) {
     try {
-        $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $body -Compress))
+        $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $body -Depth 6 -Compress))
         $req = [System.Net.HttpWebRequest]::Create($ServerUrl + $path)
         $req.Method = 'POST'
         $req.ContentType = 'application/json; charset=utf-8'
@@ -121,7 +123,11 @@ function Invoke-Api([string]$path, [hashtable]$body) {
 function Save-SessionFile {
     if ($Test) { return }
     try {
-        $o = @{ token = $S.Token; name = $S.Name; remainingSec = [int](Get-LocalRemaining); savedTicks = [DateTime]::UtcNow.Ticks }
+        $o = @{
+            mode = $S.Mode; token = $S.Token; name = $S.Name; childId = $S.ChildId
+            remainingSec = [int](Get-LocalRemaining); savedTicks = [DateTime]::UtcNow.Ticks
+            rid = $S.Rid; recStart = [long]$S.RecStart; recSec = [long](Get-RecSec); okSec = [long](Get-UnreportedSec)
+        }
         Set-Content -Path $SessionFile -Value (ConvertTo-Json -InputObject $o -Compress) -Encoding UTF8
     } catch { }
 }
@@ -130,6 +136,101 @@ function Read-SessionFile {
     return $null
 }
 function Remove-SessionFile { try { Remove-Item $SessionFile -Force -ErrorAction SilentlyContinue } catch { } }
+
+# ---------------------------------------------------------------- 관리 컴퓨터가 꺼졌을 때 (오프라인)
+function New-Rid { [guid]::NewGuid().ToString('N') }
+
+function Get-WeekStartOf([DateTime]$day) {
+    $d = $day.Date
+    $off = ([int]$d.DayOfWeek + 6) % 7      # 월요일 = 0
+    return $d.AddDays(-$off).ToString('yyyy-MM-dd')
+}
+
+function Test-PasswordHash([string]$pw, [string]$stored) {
+    try {
+        $parts = $stored.Split(':')
+        $salt = [Convert]::FromBase64String($parts[0])
+        $expected = [Convert]::FromBase64String($parts[1])
+        $kdf = New-Object System.Security.Cryptography.Rfc2898DeriveBytes($pw, $salt, 10000)
+        $actual = $kdf.GetBytes(32)
+        $diff = 0
+        for ($i = 0; $i -lt 32; $i++) { $diff = $diff -bor ($actual[$i] -bxor $expected[$i]) }
+        return ($diff -eq 0)
+    } catch { return $false }
+}
+
+# 못 보낸 사용 기록 목록
+function Read-Pending {
+    try {
+        if (Test-Path $PendingFile) {
+            $x = Get-Content $PendingFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            return @($x | Where-Object { $_ })
+        }
+    } catch { }
+    return @()
+}
+function Write-Pending($list) {
+    if ($Test) { return }
+    try { Set-Content -Path $PendingFile -Value (ConvertTo-Json -InputObject @($list) -Depth 4 -Compress) -Encoding UTF8 } catch { }
+}
+function Set-PendingRecord([string]$rid, [string]$childId, [string]$name, [long]$startTicks, [long]$sec, [bool]$open) {
+    if ($Test -or -not $childId) { return }
+    $list = @(Read-Pending | Where-Object { [string]$_.rid -ne $rid })
+    $list += [pscustomobject]@{ rid = $rid; childId = $childId; name = $name; startTicks = $startTicks; sec = $sec; open = $open }
+    Write-Pending $list
+}
+function Close-OpenRecords {
+    $list = @(Read-Pending)
+    $changed = $false
+    foreach ($r in $list) { if ($r.open) { $r.open = $false; $changed = $true } }
+    if ($changed) { Write-Pending $list }
+}
+
+# 못 보낸 기록을 관리 컴퓨터로 보내기
+function Sync-Pending {
+    $closed = @(Read-Pending | Where-Object { -not $_.open -and [long]$_.sec -gt 0 })
+    if ($closed.Count -eq 0) { return $true }
+    $recs = @($closed | ForEach-Object { @{ rid = [string]$_.rid; childId = [string]$_.childId; startTicks = [long]$_.startTicks; sec = [long]$_.sec } })
+    $r = Invoke-Api '/api/offline-sync' @{ pc = $PcName; pcId = $PcId; records = $recs }
+    if ($null -eq $r -or -not $r.ok) { return $false }
+    $done = @($r.synced | ForEach-Object { [string]$_ })
+    Write-Pending @(Read-Pending | Where-Object { $done -notcontains [string]$_.rid })
+    Write-Log ('관리 컴퓨터에 못 보낸 사용 기록 {0}건 보냄' -f $done.Count)
+    return $true
+}
+
+# 명단 받아 두기
+function Update-Roster {
+    $r = Invoke-Api '/api/roster' @{ pcId = $PcId }
+    if ($null -eq $r -or -not $r.ok) { return }
+    $S.Roster = $r
+    if (-not $Test) { try { Set-Content -Path $RosterFile -Value (ConvertTo-Json -InputObject $r -Depth 6 -Compress) -Encoding UTF8 } catch { } }
+}
+function Get-Roster {
+    if ($S.Roster) { return $S.Roster }
+    try { if (Test-Path $RosterFile) { $S.Roster = Get-Content $RosterFile -Raw -Encoding UTF8 | ConvertFrom-Json } } catch { }
+    return $S.Roster
+}
+
+# 저장된 명단 + 이 PC에서 아직 못 보낸 기록으로 남은 시간 계산
+function Get-OfflineRemaining($child) {
+    $ros = Get-Roster
+    $thisWeek = Get-WeekStartOf (Get-Date)
+    if ([string]$ros.weekStart -eq $thisWeek) {
+        $base = [Math]::Max(0, [double]$child.weeklySec - [double]$child.usedBaseSec)
+        $bonus = [double]$child.bonusSec
+    } else {
+        $base = [double]$child.weeklySec                       # 월요일이 지났으면 다시 채움
+        $bonus = if ($ros.bonusResetsWeekly) { 0 } else { [double]$child.bonusSec }
+    }
+    $used = 0.0
+    foreach ($p in (Read-Pending)) {
+        if ([string]$p.childId -ne [string]$child.id) { continue }
+        $start = ([DateTime]::new([long]$p.startTicks, [DateTimeKind]::Utc)).ToLocalTime()
+        if ((Get-WeekStartOf $start) -eq $thisWeek) { $used += [double]$p.sec }
+    }
+    return ($base + $bonus - $used)
+}
 
 # ---------------------------------------------------------------- 브라우저
 function Get-BrowserWindows {
@@ -154,8 +255,22 @@ $S = @{
     Warned   = @{}
     Corner   = 'Bottom'
     Ticks    = 0
+    Mode     = ''            # online: 관리 컴퓨터와 연결해서 사용 / offline: 저장된 명단으로 사용
+    ChildId  = ''
+    OkBase   = 0.0           # online: 관리 컴퓨터에 아직 알리지 못한 사용 시간(초) = OkBase + OkSw
+    OkSw     = New-Object System.Diagnostics.Stopwatch
+    Rid      = ''            # offline: 이 사용 기록 번호
+    RecStart = [long]0
+    RecBase  = 0.0           # offline: 기록된 사용 시간(초) = RecBase + RunSw
+    RunSw    = New-Object System.Diagnostics.Stopwatch
+    RecSaveSw = New-Object System.Diagnostics.Stopwatch
+    RosterSw = New-Object System.Diagnostics.Stopwatch
+    Roster   = $null
+    Fails    = @{}
 }
 function Get-LocalRemaining { $S.Remaining - $S.SyncSw.Elapsed.TotalSeconds }
+function Get-RecSec { if ($S.Mode -eq 'offline') { return ($S.RecBase + $S.RunSw.Elapsed.TotalSeconds) } return 0 }
+function Get-UnreportedSec { if ($S.Mode -eq 'online') { return ($S.OkBase + $S.OkSw.Elapsed.TotalSeconds) } return 0 }
 
 function Format-Left([double]$sec) {
     $s = [int][Math]::Ceiling([Math]::Max(0, $sec))
@@ -318,7 +433,9 @@ function Set-Msg([string]$text, [switch]$Info) {
     $MsgLabel.Text = $text
 }
 function Set-Status {
-    $StatusLabel.Text = if ($S.Online) { "관리 컴퓨터 연결됨 · $PcName" } else { "⚠ 관리 컴퓨터에 연결 안 됨 · $PcName" }
+    $StatusLabel.Text = if ($S.Online) { "관리 컴퓨터 연결됨 · $PcName" }
+        elseif (Get-Roster) { "관리 컴퓨터 꺼짐 · 저장된 명단으로 로그인할 수 있어요 · $PcName" }
+        else { "⚠ 관리 컴퓨터에 연결 안 됨 · $PcName" }
 }
 
 # ---- 남은 시간 표시 (오른쪽 아래) + 그만하기 버튼
@@ -399,7 +516,7 @@ function Show-Popup([string]$Text, [int]$Seconds = 8) {
 # ---------------------------------------------------------------- 단계 전환
 function Show-Lock {
     $S.Phase = 'Locked'
-    $S.Token = ''; $S.Name = ''
+    $S.Token = ''; $S.Name = ''; $S.Mode = ''; $S.ChildId = ''
     if ($Overlay.Visible) { $Overlay.Hide() }
     if ($EndForm.Visible) { $EndForm.Hide() }
     $NameBox.Text = ''; $PwBox.Text = ''
@@ -417,7 +534,30 @@ function Update-Overlay {
     $Overlay.BackColor = if ($left -le 60) { $ColorRed } elseif ($left -le 300) { $ColorWarn } else { $ColorDark }
 }
 
-function Start-Active([string]$token, [string]$name, [double]$remaining, [switch]$Welcome) {
+# 온라인 사용 시작 (관리 컴퓨터와 연결)
+function Start-Active([string]$token, [string]$name, [double]$remaining, [string]$childId, [double]$unreported = 0, [switch]$Welcome) {
+    $S.Mode = 'online'
+    $S.ChildId = $childId
+    $S.OkBase = $unreported
+    $S.OkSw.Restart()
+    Enter-Active $token $name $remaining -Welcome:$Welcome
+}
+
+# 오프라인 사용 시작 (관리 컴퓨터 꺼짐: 이 PC에 기록)
+function Start-Offline([string]$childId, [string]$name, [double]$remaining, [string]$rid, [long]$recStart, [double]$recBase = 0, [switch]$Welcome) {
+    $S.Mode = 'offline'
+    $S.ChildId = $childId
+    $S.Rid = $rid
+    $S.RecStart = $recStart
+    $S.RecBase = $recBase
+    $S.RunSw.Restart()
+    $S.RecSaveSw.Restart()
+    Set-PendingRecord $rid $childId $name $recStart ([long]$recBase) $true
+    Enter-Active '' $name $remaining -Welcome:$Welcome
+    Write-Log "관리 컴퓨터가 꺼져 있어 이 PC에 기록하며 사용: $name"
+}
+
+function Enter-Active([string]$token, [string]$name, [double]$remaining, [switch]$Welcome) {
     $S.Phase = 'Active'
     $S.Token = $token
     $S.Name = $name
@@ -431,14 +571,28 @@ function Start-Active([string]$token, [string]$name, [double]$remaining, [switch
     Update-Overlay
     if (-not $Overlay.Visible) { Set-OverlayPosition; $Overlay.Show() }
     $Overlay.TopMost = $true
-    if ($Welcome) { Show-Popup "$name, 반가워요!`n이번 주 남은 시간: $(Format-Minutes $remaining)" 4 }
+    if ($Welcome) {
+        $note = if ($S.Mode -eq 'offline') { "`n(관리 컴퓨터가 꺼져 있어 이 컴퓨터에 기록해요)" } else { '' }
+        Show-Popup "$name, 반가워요!`n이번 주 남은 시간: $(Format-Minutes $remaining)$note" 4
+    }
     Write-Log ('로그인: {0} (남은 {1}초)' -f $name, [int]$remaining)
 }
 
-# 서버에 로그아웃 알리고 정리 (화면 전환은 따로)
+# 사용 끝: 관리 컴퓨터에 알리거나(온라인), 이 PC에 기록을 닫아 둠(오프라인). 화면 전환은 따로
 function Close-ServerSession([string]$reason) {
-    if ($S.Token) { $null = Invoke-Api '/api/logout' @{ token = $S.Token; reason = $reason } }
+    if ($S.Mode -eq 'offline') {
+        Set-PendingRecord $S.Rid $S.ChildId $S.Name $S.RecStart ([long](Get-RecSec)) $false
+        $S.RunSw.Reset()
+    } elseif ($S.Token) {
+        $r = Invoke-Api '/api/logout' @{ token = $S.Token; reason = $reason }
+        if ($null -eq $r -or (-not $r.ok -and [string]$r.error -eq 'expired')) {
+            # 관리 컴퓨터가 꺼져서 못 알린 시간은 기록해 뒀다가 나중에 보냄
+            $sec = [long](Get-UnreportedSec)
+            if ($sec -gt 0) { Set-PendingRecord (New-Rid) $S.ChildId $S.Name ([DateTime]::UtcNow.AddSeconds(-$sec).Ticks) $sec $false }
+        }
+    }
     $S.Token = ''
+    $S.Mode = ''
     Remove-SessionFile
 }
 
@@ -487,12 +641,34 @@ function Invoke-Login {
     $PwBox.Text = ''
     if ($null -eq $r) {
         $S.Online = $false; Set-Status
-        Set-Msg "관리 컴퓨터에 연결할 수 없어요.`n선생님께 알려 주세요."
+        Invoke-OfflineLogin $name $pw
         return
     }
     $S.Online = $true; Set-Status
     if (-not $r.ok) { Set-Msg ([string]$r.message); $PwBox.Focus() | Out-Null; return }
-    Start-Active ([string]$r.token) ([string]$r.name) ([double]$r.remainingSec) -Welcome
+    Start-Active ([string]$r.token) ([string]$r.name) ([double]$r.remainingSec) ([string]$r.childId) -Welcome
+}
+
+# 관리 컴퓨터가 꺼져 있을 때: 저장된 명단으로 로그인
+function Invoke-OfflineLogin([string]$name, [string]$pw) {
+    $ros = Get-Roster
+    if (-not $ros) { Set-Msg "관리 컴퓨터에 연결할 수 없어요.`n선생님께 알려 주세요."; return }
+    $key = $name.ToLower()
+    $f = $S.Fails[$key]
+    if ($f -and $f.until -gt [DateTime]::UtcNow) { Set-Msg '비밀번호를 여러 번 틀렸어요. 1분 뒤에 다시 해 보세요.'; return }
+    $child = @($ros.children | Where-Object { ([string]$_.name).Trim() -ieq $name }) | Select-Object -First 1
+    if (-not $child -or -not (Test-PasswordHash $pw ([string]$child.hash))) {
+        if (-not $f) { $f = @{ n = 0; until = [DateTime]::MinValue }; $S.Fails[$key] = $f }
+        $f.n = [int]$f.n + 1
+        if ($f.n -ge 5) { $f.n = 0; $f.until = [DateTime]::UtcNow.AddMinutes(1) }
+        Set-Msg '이름 또는 비밀번호가 맞지 않아요.'
+        $PwBox.Focus() | Out-Null
+        return
+    }
+    $S.Fails.Remove($key)
+    $rem = Get-OfflineRemaining $child
+    if ($rem -le 0) { Set-Msg '이번 주 사용 시간을 모두 썼어요. 월요일에 다시 채워져요.'; return }
+    Start-Offline ([string]$child.id) ([string]$child.name) $rem (New-Rid) ([DateTime]::UtcNow.Ticks) 0 -Welcome
 }
 $LoginBtn.add_Click({ Invoke-Login })
 
@@ -557,8 +733,16 @@ $StopBtn.add_Click({
 function Sync-Heartbeat {
     $S.HbSw.Restart()
     $r = Invoke-Api '/api/heartbeat' @{ token = $S.Token }
-    if ($null -eq $r) { $S.Online = $false; return }   # 연결 끊김: 내 시계로 계속 셈
+    if ($null -eq $r) { $S.Online = $false; Save-SessionFile; return }   # 연결 끊김: 내 시계로 계속 셈 (못 알린 시간 저장)
     $S.Online = $true
+    if (-not $r.ok -and [string]$r.error -eq 'expired' -and $S.ChildId) {
+        # 관리 컴퓨터가 오래 꺼졌다 켜져서 로그인이 끊긴 경우: 쫓아내지 않고 이 PC에 기록하며 계속 사용
+        $left = Get-LocalRemaining
+        $unrep = Get-UnreportedSec
+        $S.Token = ''
+        Start-Offline $S.ChildId $S.Name $left (New-Rid) ([DateTime]::UtcNow.AddSeconds(-$unrep).Ticks) $unrep
+        return
+    }
     if (-not $r.ok) {
         Write-Log "서버가 사용을 끝냄: $($r.message)"
         $S.Token = ''
@@ -569,6 +753,7 @@ function Sync-Heartbeat {
     }
     $S.Remaining = [double]$r.remainingSec
     $S.SyncSw.Restart()
+    $S.OkBase = 0; $S.OkSw.Restart()   # 여기까지 관리 컴퓨터가 시간을 뺐음
     # 선물로 시간이 늘었으면 경고를 다시 할 수 있게
     foreach ($w in $WarnList) { if ($S.Remaining -gt $w * 60 + 5) { $S.Warned["$w"] = $false } }
     Save-SessionFile
@@ -591,12 +776,27 @@ function Invoke-Tick {
                 if (-not $S.PingSw.IsRunning -or $S.PingSw.Elapsed.TotalSeconds -ge 30) {
                     $S.PingSw.Restart()
                     $S.Online = ($null -ne (Invoke-Api '/api/ping' @{}))
+                    if ($S.Online) {
+                        # 못 보낸 기록부터 보내고, 그다음 명단을 새로 받아 둠
+                        $synced = Sync-Pending
+                        if ($synced -and (-not $S.RosterSw.IsRunning -or $S.RosterSw.Elapsed.TotalSeconds -ge 120 -or -not $S.Roster)) {
+                            Update-Roster; $S.RosterSw.Restart()
+                        }
+                    }
                     Set-Status
                 }
             }
             'Active' {
-                $hb = $S.HbSw.Elapsed.TotalSeconds
-                if ($hb -ge $HbSec -or ((Get-LocalRemaining) -le 0 -and $hb -ge 5)) { Sync-Heartbeat }
+                if ($S.Mode -eq 'offline') {
+                    if ($S.RecSaveSw.Elapsed.TotalSeconds -ge 15) {
+                        Set-PendingRecord $S.Rid $S.ChildId $S.Name $S.RecStart ([long](Get-RecSec)) $true
+                        Save-SessionFile
+                        $S.RecSaveSw.Restart()
+                    }
+                } else {
+                    $hb = $S.HbSw.Elapsed.TotalSeconds
+                    if ($hb -ge $HbSec -or ((Get-LocalRemaining) -le 0 -and $hb -ge 5)) { Sync-Heartbeat }
+                }
                 if ($S.Phase -ne 'Active') { break }
 
                 $left = Get-LocalRemaining
@@ -631,25 +831,42 @@ function Invoke-Tick {
 $saved = if ($Test) { $null } else { Read-SessionFile }
 Write-Log ("시작 (이어가기: {0}, 서버: {1})" -f [bool]$Resume, $ServerUrl)
 Show-Lock
-if ($saved -and $saved.token) {
-    if ($Resume) {
-        # 누가 프로그램을 강제로 껐다가 다시 켜진 경우: 로그인 상태 그대로 이어감
+if ($saved) {
+    $elapsed = [Math]::Max(0, ([DateTime]::UtcNow.Ticks - [long]$saved.savedTicks) / 10000000)
+    $savedRemain = [double]$saved.remainingSec - $elapsed
+    if ($Resume -and [string]$saved.mode -eq 'offline' -and $saved.rid) {
+        # 누가 프로그램을 강제로 껐다가 다시 켜진 경우: 오프라인 사용 그대로 이어감
+        Start-Offline ([string]$saved.childId) ([string]$saved.name) $savedRemain ([string]$saved.rid) ([long]$saved.recStart) ([double]$saved.recSec + $elapsed)
+    } elseif ($Resume -and $saved.token) {
+        # 온라인 사용 이어가기
         $r = Invoke-Api '/api/heartbeat' @{ token = [string]$saved.token }
         if ($r -and $r.ok) {
-            Start-Active ([string]$saved.token) ([string]$r.name) ([double]$r.remainingSec)
+            Start-Active ([string]$saved.token) ([string]$r.name) ([double]$r.remainingSec) ([string]$r.childId)
         } elseif ($null -eq $r) {
-            $elapsed = ([DateTime]::UtcNow.Ticks - [long]$saved.savedTicks) / 10000000
-            Start-Active ([string]$saved.token) ([string]$saved.name) ([double]$saved.remainingSec - $elapsed)
+            Start-Active ([string]$saved.token) ([string]$saved.name) $savedRemain ([string]$saved.childId) ([double]$saved.okSec + $elapsed)
             $S.Online = $false
+        } elseif ([string]$r.error -eq 'expired' -and $saved.childId) {
+            $unrep = [double]$saved.okSec + $elapsed
+            Start-Offline ([string]$saved.childId) ([string]$saved.name) $savedRemain (New-Rid) ([DateTime]::UtcNow.AddSeconds(-$unrep).Ticks) $unrep
         } else {
             Remove-SessionFile
         }
     } else {
         # 새로 로그인(재부팅 등): 지난 사용은 끝난 것으로 처리
-        $null = Invoke-Api '/api/logout' @{ token = [string]$saved.token; reason = '재부팅/재로그인' }
+        if ([string]$saved.mode -eq 'offline') {
+            Close-OpenRecords
+        } elseif ($saved.token) {
+            # 꺼져 있던 시간까지 빼지 않도록, 마지막으로 기록된 사용 시간만 따로 보냄
+            $null = Invoke-Api '/api/logout' @{ token = [string]$saved.token; reason = '재부팅/재로그인'; charge = $false }
+            $sec = [long]$saved.okSec
+            if ($sec -gt 0 -and $saved.childId) {
+                Set-PendingRecord (New-Rid) ([string]$saved.childId) ([string]$saved.name) ([DateTime]::UtcNow.AddSeconds(-$sec).Ticks) $sec $false
+            }
+        }
         Remove-SessionFile
     }
 }
+if (-not $Resume) { Close-OpenRecords }
 
 $Timer = New-Object System.Windows.Forms.Timer
 $Timer.Interval = 1000

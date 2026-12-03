@@ -83,6 +83,7 @@ function New-EmptyData {
         children = @{}
         sessions = @{}
         history  = (New-Object System.Collections.ArrayList)
+        syncedIds = (New-Object System.Collections.ArrayList)   # 이미 받은 오프라인 기록 번호 (두 번 빼지 않게)
     }
 }
 
@@ -92,6 +93,7 @@ function Read-Data {
     $empty = New-EmptyData
     foreach ($k in @($empty.Keys)) { if ($null -eq $d[$k]) { $d[$k] = $empty[$k] } }
     if (-not ($d.history -is [System.Collections.ArrayList])) { $d.history = New-Object System.Collections.ArrayList }
+    if (-not ($d.syncedIds -is [System.Collections.ArrayList])) { $d.syncedIds = New-Object System.Collections.ArrayList }
     return $d
 }
 
@@ -118,11 +120,12 @@ function Add-History([hashtable]$h) {
 }
 
 # ---------------------------------------------------------------- 주간 시간 계산
-function Get-WeekStart {
-    $d = (Get-Date).Date
+function Get-WeekStartOf([DateTime]$day) {
+    $d = $day.Date
     $off = ([int]$d.DayOfWeek + 6) % 7      # 월요일 = 0
     return $d.AddDays(-$off).ToString('yyyy-MM-dd')
 }
+function Get-WeekStart { return (Get-WeekStartOf (Get-Date)) }
 
 function Update-Week($c) {
     $ws = Get-WeekStart
@@ -296,7 +299,7 @@ function Invoke-ClientApi([string]$path, $body) {
             }
             Save-Data
             Write-Log ("로그인: {0} @ {1} (남은 {2}초)" -f $c.name, $pc, $rem)
-            return @{ ok = $true; token = $token; name = [string]$c.name; remainingSec = $rem }
+            return @{ ok = $true; token = $token; name = [string]$c.name; childId = [string]$c.id; remainingSec = $rem }
         }
 
         '/api/heartbeat' {
@@ -309,7 +312,53 @@ function Invoke-ClientApi([string]$path, $body) {
             [void](Update-Week $c)
             Update-SessionCharge $s $c
             Save-Data
-            return @{ ok = $true; remainingSec = (Get-Remaining $c); name = [string]$c.name }
+            return @{ ok = $true; remainingSec = (Get-Remaining $c); name = [string]$c.name; childId = [string]$c.id }
+        }
+
+        # 아이 PC가 관리 컴퓨터가 꺼졌을 때를 대비해 저장해 두는 명단
+        '/api/roster' {
+            $changed = $false
+            $list = New-Object System.Collections.ArrayList
+            foreach ($c in $Data.children.Values) {
+                if (Update-Week $c) { $changed = $true }
+                [void]$list.Add(@{
+                    id = [string]$c.id; name = [string]$c.name; hash = [string]$c.hash
+                    weeklySec = (Get-WeeklySec $c); usedBaseSec = [long]$c.usedBaseSec; bonusSec = [long]$c.bonusSec
+                })
+            }
+            if ($changed) { Save-Data }
+            return @{ ok = $true; weekStart = (Get-WeekStart); bonusResetsWeekly = [bool]$Cfg.BonusResetsWeekly; children = $list }
+        }
+
+        # 관리 컴퓨터가 꺼져 있는 동안 아이 PC에서 쓴 시간 받기
+        '/api/offline-sync' {
+            $done = New-Object System.Collections.ArrayList
+            $thisWeek = Get-WeekStart
+            foreach ($r in @($body.records)) {
+                if (-not $r) { continue }
+                $rid = [string]$r.rid
+                if (-not $rid) { continue }
+                if (-not $Data.syncedIds.Contains($rid)) {
+                    $c = $Data.children[[string]$r.childId]
+                    $sec = [long]$r.sec
+                    if ($c -and $sec -gt 0) {
+                        [void](Update-Week $c)
+                        $start = ([DateTime]::new([long]$r.startTicks, [DateTimeKind]::Utc)).ToLocalTime()
+                        if ((Get-WeekStartOf $start) -eq $thisWeek) { Add-Usage $c $sec }
+                        else { $c.totalSec = [long]$c.totalSec + $sec }   # 지난주 사용은 이번 주 시간에서 빼지 않음
+                        Add-History @{
+                            type = 'session'; name = [string]$c.name; pc = [string]$body.pc; sec = $sec
+                            note = ('관리 컴퓨터 꺼졌을 때 사용, {0} 시작' -f $start.ToString('MM/dd HH:mm'))
+                            start = $start.ToString('yyyy-MM-dd HH:mm')
+                        }
+                    }
+                    [void]$Data.syncedIds.Add($rid)
+                }
+                [void]$done.Add($rid)
+            }
+            while ($Data.syncedIds.Count -gt 5000) { $Data.syncedIds.RemoveAt(0) }
+            if ($done.Count) { Save-Data; Write-Log ('오프라인 기록 {0}건 받음 ({1})' -f $done.Count, [string]$body.pc) }
+            return @{ ok = $true; synced = $done }
         }
 
         '/api/logout' {
@@ -317,11 +366,15 @@ function Invoke-ClientApi([string]$path, $body) {
             if ($Data.sessions.ContainsKey($tok)) {
                 $s = $Data.sessions[$tok]
                 $c = $Data.children[[string]$s.childId]
-                Close-Session $tok ([string]$body.reason) -Charge
+                # charge=false: 재부팅 정리용. 쓴 시간은 아이 PC가 기록으로 따로 보냄
+                if ($body.charge -eq $false) { Close-Session $tok ([string]$body.reason) }
+                else { Close-Session $tok ([string]$body.reason) -Charge }
                 Save-Data
                 if ($c) { Write-Log ("로그아웃: {0} @ {1}" -f $c.name, $s.pc) }
+                return @{ ok = $true }
             }
-            return @{ ok = $true }
+            # 모르는(이미 끊긴) 로그인: 아이 PC가 못 알린 시간을 따로 보내도록 알려 줌
+            return (Fail '이미 끝난 로그인이에요.' 'expired')
         }
     }
     return (Fail '알 수 없는 요청' 'notfound')
